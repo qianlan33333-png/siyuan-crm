@@ -159,8 +159,19 @@ def test_execution_timeline_graph_indexes_are_the_single_head() -> None:
     ai_audience_wecom_contacts_view_repair_source = (
         ai_audience_wecom_contacts_view_repair.read_text(encoding="utf-8")
     )
+    archive_job_run_ledger_compatibility = (
+        VERSIONS / "0161_reconcile_archive_job_run_ledger.py"
+    )
+    archive_job_run_ledger_compatibility_source = (
+        archive_job_run_ledger_compatibility.read_text(encoding="utf-8")
+    )
 
-    assert heads == {"0160_ai_audience_wecom_contacts_view_repair"}
+    assert heads == {"0161_reconcile_archive_job_run_ledger"}
+    assert revisions["0161_reconcile_archive_job_run_ledger"]["down_revision"] == (
+        "0160_ai_audience_wecom_contacts_view_repair"
+    )
+    assert "op." not in archive_job_run_ledger_compatibility_source
+    assert "sync_runs" not in archive_job_run_ledger_compatibility_source
     assert revisions["0160_ai_audience_wecom_contacts_view_repair"]["down_revision"] == (
         "0159_ai_automation_lane_rollout_audit"
     )
