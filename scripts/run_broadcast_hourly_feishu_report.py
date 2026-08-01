@@ -1,6 +1,6 @@
-"""群发队列飞书小时报触发脚本。
+"""系统运营巡检飞书小时报触发脚本。
 
-定时任务通过 systemd/cron 拉起本脚本；脚本只调用服务端小时报逻辑，不在前端做轮询。
+沿用既有 systemd unit 名称以保证平滑升级；报告覆盖 timer、外部推送和内部消费。
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     result = run()
     print_json(result)
-    return 1 if result.get("status") == "failed" else 0
+    return 0 if result.get("status") in {"sent", "skipped_duplicate"} else 1
 
 
 if __name__ == "__main__":

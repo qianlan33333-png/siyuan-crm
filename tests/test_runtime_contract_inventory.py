@@ -32,7 +32,7 @@ def test_runtime_contract_inventory_covers_r00_behavior_surfaces() -> None:
     assert all("responses" in route["contract"] for route in routes)
 
     assert inventory["migration_heads"] == [
-        "0161_reconcile_archive_job_run_ledger"
+        "0162_ai_audience_groups_binding"
     ]
     assert len(inventory["tables"]) >= 150
     owned_lifecycles = {"canonical", "read_model", "event", "queue", "config"}
@@ -99,6 +99,14 @@ def test_runtime_contract_inventory_covers_r00_behavior_surfaces() -> None:
         "service": "aicrm-job-catalog-scheduler.service",
         "kick_after_timer_restart": False,
         "kick_failure_fatal": False,
+    }
+    assert runtime_units["openclaw-broadcast-hourly-feishu-report.timer"] == {
+        "unit": "openclaw-broadcast-hourly-feishu-report.timer",
+        "kind": "timer",
+        "state": "active_autostart",
+        "service": "openclaw-broadcast-hourly-feishu-report.service",
+        "kick_after_timer_restart": True,
+        "kick_failure_fatal": True,
     }
     for unit_name in (
         "openclaw-internal-event-worker.timer",
