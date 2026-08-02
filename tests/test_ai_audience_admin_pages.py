@@ -386,6 +386,9 @@ def test_admin_ai_audience_packages_api_returns_lightweight_read_model(next_clie
         "refresh_mode_label": "每 3 分钟",
         "group_id": None,
         "group_name": "未分组",
+        "template_key": "",
+        "template_version": None,
+        "template_label": "历史配置",
     }
     assert by_key["admin_counted"] == {
         "id": counted_id,
@@ -398,6 +401,9 @@ def test_admin_ai_audience_packages_api_returns_lightweight_read_model(next_clie
         "refresh_mode_label": "每 3 分钟",
         "group_id": None,
         "group_name": "未分组",
+        "template_key": "",
+        "template_version": None,
+        "template_label": "历史配置",
     }
     assert by_key["admin_daily"]["id"] == daily_id
     assert by_key["admin_daily"]["refresh_mode"] == "daily_0200"
@@ -469,22 +475,25 @@ def test_admin_ai_audience_detail_page_has_required_sections_without_top_actions
     html = response.text
     assert 'aria-label="人群包基础摘要"' in html
     assert 'aria-label="人群包配置维度"' in html
-    assert html.count('data-panel="') == 4
-    assert html.count('<section class="ai-panel') == 4
+    assert html.count('data-panel="') == 5
+    assert html.count('<section class="ai-panel') == 5
     for expected in (
         'data-panel="basic"',
         'data-panel="automation"',
         'data-panel="senders"',
         'data-panel="members"',
+        'data-panel="records"',
         'id="panel-basic"',
         'id="panel-automation"',
         'id="panel-senders"',
         'id="panel-members"',
+        'id="panel-records"',
         'id="saveCurrentDimensionBtn"',
         'id="packageGroupSelect"',
         'id="automationCapabilitySelector"',
         "自动化话术能力",
         "automation_capability_selector.js",
+        "send_content_readonly_detail.js",
     ):
         assert expected in html
     for expected in (
@@ -492,6 +501,7 @@ def test_admin_ai_audience_detail_page_has_required_sections_without_top_actions
         "自动化话术能力",
         "发送人白名单",
         "成员列表",
+        "发送记录",
         "当前人数",
         "最后一次刷新",
         "刷新方式",
@@ -518,6 +528,7 @@ def test_admin_ai_audience_detail_page_has_required_sections_without_top_actions
         "外部联系人 ID",
         "/api/admin/ai-audience/packages/123",
         "/api/admin/ai-audience/packages/123/members",
+        "/api/admin/ai-audience/packages/123/send-records",
         "/api/admin/ai-audience/packages/123/automation-binding",
         "/api/admin/ai-audience/package-groups",
         "/api/admin/automation-agents",
@@ -526,6 +537,17 @@ def test_admin_ai_audience_detail_page_has_required_sections_without_top_actions
         'body: { items: normalized }',
         'body: {\n          name:',
         "createBindingController",
+        "发送来源",
+        "发送状态",
+        "发送时间",
+        "失败原因",
+        "发送明细",
+        "ai_audience_send_records.js",
+        "data-send-records-api-url",
+        "AICRMAudienceSendRecords.enter",
+        "sendRecordPrevBtn",
+        "sendRecordNextBtn",
+        'aria-label="发送明细"',
     ):
         assert expected in html
     for forbidden in (
@@ -647,6 +669,13 @@ def test_admin_ai_audience_package_detail_requires_admin_and_redacts_sensitive_f
         "natural_language_definition": "近 30 天提交问卷且已加微",
         "group_id": None,
         "group_name": "未分组",
+        "template_key": "",
+        "template_version": None,
+        "template_label": "历史配置",
+        "current_version_id": None,
+        "current_version_number": None,
+        "template_parameters": {},
+        "is_historical_config": True,
     }
     response_text = json.dumps(response.json(), ensure_ascii=False)
     for forbidden in ("sql_text", "inbound_webhook_secret", "signing_secret", "payload_json", "wm_hidden"):
