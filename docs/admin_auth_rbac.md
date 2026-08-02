@@ -21,7 +21,7 @@
 - `super_admin`：全部后台能力和授权成员管理；独占 `manage_api_clients`，可创建、轮换和启停外部 API/MCP 客户端。
 - `automation_admin`：自动化与运营相关读写能力。
 - `questionnaire_admin`：问卷相关读写能力。
-- `config_admin`：系统配置相关读写能力；可查看 API 客户端状态，但不能创建、编辑、轮换或启停客户端。
+- `config_admin`：系统配置相关读写能力；可生成、轮换和停用系统唯一的 CRM 开放 API Key；可查看其他 API 客户端状态，但不能创建、编辑、轮换或启停 OAuth/MCP 客户端。
 - `viewer`：只读；所有写操作返回 `403`。
 
 最终授权以 route policy 声明的 capability 和 `aicrm_next/platform/admin_auth/capabilities.py` 映射为准。
@@ -43,4 +43,4 @@
 
 ## 机器调用边界
 
-内部 Worker、CLI 和外部 Agent 不使用后台 Cookie，也不接受共享静态 Bearer。独立进程按 workload 使用注册 client 换取短期 JWT；同进程任务直接传受控 `AuthContext`。业务 Handler 不读取 Cookie、Authorization 或 secret，只消费统一 middleware 注入的 `AuthContext`。
+内部 Worker、CLI 和外部 Agent 不使用后台 Cookie。内部 Worker、MCP 与写操作仍按 workload 使用注册 client 换取短期 JWT；CRM 开放只读接口另支持后台生成、数据库哈希存储的单例 API Key，不接受运行环境共享 Bearer。业务 Handler 不读取 Cookie、Authorization 或 secret，只消费统一 middleware 注入的 `AuthContext`。
