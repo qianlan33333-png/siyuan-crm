@@ -356,6 +356,7 @@
     signedPageUrl.searchParams.delete("sidebar_oauth_error");
     const url = new URL(endpoint("jssdkConfigUrl"), window.location.origin);
     url.searchParams.set("url", signedPageUrl.toString());
+    if (state.external_userid) url.searchParams.set("external_userid", state.external_userid);
     return url.toString();
   }
 
@@ -407,19 +408,24 @@
     return Math.max(1, Math.min(fallbackMs || SDK_TIMEOUT_MS, state.bootDeadline - Date.now()));
   }
 
-  async function requestJssdkConfig(timeoutMs) {
+  async function requestJssdkConfig(timeoutMs, options) {
     const url = jssdkConfigUrl();
-    const cached = readJssdkConfigCache(url);
-    if (cached) return cached;
-    const pending = state.jssdkConfigRequests.get(url);
-    if (pending) return pending;
+    const force = Boolean(options && options.force);
+    if (!force) {
+      const cached = readJssdkConfigCache(url);
+      if (cached) return cached;
+      const pending = state.jssdkConfigRequests.get(url);
+      if (pending) return pending;
+    }
     const request = requestJson(url, { timeoutMs: Math.max(1, Number(timeoutMs) || SDK_TIMEOUT_MS), retryCount: 0 })
       .then((payload) => {
         writeJssdkConfigCache(url, payload);
         return payload;
       })
-      .finally(() => state.jssdkConfigRequests.delete(url));
-    state.jssdkConfigRequests.set(url, request);
+      .finally(() => {
+        if (!force) state.jssdkConfigRequests.delete(url);
+      });
+    if (!force) state.jssdkConfigRequests.set(url, request);
     return request;
   }
 
@@ -476,8 +482,9 @@
     }
   }
 
-  async function maybeStartSidebarOAuth(reason) {
+  async function maybeStartSidebarOAuth(reason, options) {
     if (state.sidebar_owner_token || state.sidebar_oauth_started || !state.external_userid) return false;
+    const force = Boolean(options && options.force);
     const params = new URLSearchParams(window.location.search);
     const oauthError = String(params.get("sidebar_oauth_error") || "").trim();
     if (oauthError) {
@@ -485,8 +492,14 @@
       return false;
     }
     if (!state.sidebar_oauth_url) {
-      await refreshSidebarOwnerToken();
+      try {
+        const payload = await requestJssdkConfig(remainingStartupBudget(SDK_TIMEOUT_MS), { force: true });
+        applySidebarOwnerToken(payload, state.external_userid);
+      } catch (error) {
+        writeDebug("sidebar oauth bootstrap refresh failed", { message: error.message || String(error) });
+      }
     }
+    if (state.sidebar_owner_token) return false;
     if (
       !state.sidebar_oauth_url &&
       ["", "viewer_session_required", "context_token_required"].indexOf(state.sidebar_owner_token_status) >= 0
@@ -500,7 +513,7 @@
     if (window.sessionStorage) {
       try {
         const key = sidebarOAuthAttemptKey();
-        if (window.sessionStorage.getItem(key) === "1") {
+        if (!force && window.sessionStorage.getItem(key) === "1") {
           writeDebug("sidebar oauth skipped after prior attempt", { reason: reason || "" });
           return false;
         }
@@ -2019,7 +2032,12 @@
       setExternalUserid(externalUserid);
       applyWeComViewerIdentity(res || {}, "getCurExternalContact");
       if (!state.bind_by_userid) state.bind_by_userid = state.owner_userid;
-      await refreshSidebarOwnerToken();
+      try {
+        const ownerContextPayload = await requestJssdkConfig(remainingStartupBudget(SDK_TIMEOUT_MS), { force: true });
+        applySidebarOwnerToken(ownerContextPayload, state.external_userid);
+      } catch (error) {
+        writeDebug("customer-aware jssdk config failed", { message: error.message || String(error) });
+      }
       writeDebug("getCurExternalContact success", {
         external_userid: state.external_userid,
         owner_userid: state.owner_userid,
@@ -2032,7 +2050,8 @@
     }
   }
 
-  async function boot() {
+  async function boot(options) {
+    const forceSidebarOAuth = Boolean(options && options.forceSidebarOAuth);
     cleanupSidebarOAuthUrl();
     state.bootDeadline = Date.now() + STARTUP_BUDGET_MS;
     setWorkbenchState(WORKBENCH_STATES.identifying_customer);
@@ -2047,15 +2066,17 @@
       }
       writeDebug("identity result", contextResult);
       if (!contextResult.ok) {
-        if (!state.sidebar_owner_token && state.external_userid && await maybeStartSidebarOAuth(contextResult.reason || "context_not_ready")) return;
+        if (!state.sidebar_owner_token && state.external_userid && await maybeStartSidebarOAuth(contextResult.reason || "context_not_ready", { force: forceSidebarOAuth })) return;
         setWorkbenchState(contextResult.status || WORKBENCH_STATES.context_missing, contextResult);
         renderRetryPanel("", contextResult.status === WORKBENCH_STATES.sdk_unavailable ? "企微 SDK 暂不可用，请确认从企微侧边栏打开，或带 external_userid 参数重试。" : "未识别到客户，请从企微客户侧边栏重新打开。");
         return;
       }
       if (!state.sidebar_owner_token) {
-        await refreshSidebarOwnerToken();
+        if (await maybeStartSidebarOAuth("owner_token_missing", { force: forceSidebarOAuth })) return;
+        setWorkbenchState(WORKBENCH_STATES.error, { message: "sidebar authorization required" });
+        renderRetryPanel("", "侧边栏授权未完成，请点击重试重新授权。");
+        return;
       }
-      if (!state.sidebar_owner_token && await maybeStartSidebarOAuth("owner_token_missing")) return;
       await loadWorkbench();
     } catch (error) {
       writeDebug("boot error", { message: error.message || String(error), stage: error.stage || "" });
@@ -2119,7 +2140,7 @@
     const retryButton = event.target.closest("[data-retry-boot]");
     if (retryButton) {
       retryButton.disabled = true;
-      boot();
+      boot({ forceSidebarOAuth: true });
       return;
     }
     const retryTabButton = event.target.closest("[data-retry-tab]");
