@@ -14,9 +14,9 @@ from .repo import connect_media_library_db, normalize_tag_groups, normalize_tags
 from .variants import (
     THUMBNAIL_SIZE_TO_VARIANT,
     add_image_variant_urls,
-    decode_image_base64,
     generate_image_variants,
-    make_thumbnail_bytes,
+    pending_image_placeholder,
+    validate_image_source_base64,
     variant_bytes,
 )
 
@@ -127,22 +127,32 @@ class PostgresMediaLibraryRepository:
         if variant_key not in {"original", "thumb_160", "thumb_320", "preview_720", "mobile_1080", "large_1440"}:
             return None
         image_id_int = int(image_id)
+        image = None
         with self._connect() as conn:
             with conn.cursor() as cur:
                 if not self._image_variants_table_exists(cur):
                     return None
                 variant = self._fetch_variant(cur, image_id_int, variant_key)
                 if not variant:
-                    cur.execute("SELECT * FROM image_library WHERE id = %s", (image_id_int,))
+                    cur.execute(
+                        "SELECT id, data_base64, source_url FROM image_library WHERE id = %s",
+                        (image_id_int,),
+                    )
                     image = cur.fetchone()
-                    if not image:
-                        return None
-                    self._ensure_image_variants(cur, dict(image))
-                    variant = self._fetch_variant(cur, image_id_int, variant_key)
-                conn.commit()
         if not variant:
-            return None
+            if not image:
+                return None
+            redirect_url = trusted_https_image_url(image.get("source_url"))
+            if redirect_url:
+                return {"redirect_url": redirect_url, "mime_type": "image/*", "generation_required": False}
+            if not str(image.get("data_base64") or "").strip():
+                raise ContractError("image source is unavailable")
+            validate_image_source_base64(str(image.get("data_base64") or ""))
+            size = 160 if variant_key in {"original", "thumb_160"} else 320 if variant_key == "thumb_320" else 720
+            return pending_image_placeholder(image_id=image_id_int, size=size)
         payload = variant_bytes(variant)
+        if not payload or not str(variant.get("mime_type") or "").lower().startswith("image/"):
+            raise ContractError("image variant is invalid")
         return {**variant, "bytes": payload, "etag": '"' + str(variant.get("checksum") or "") + '"'}
 
     def get_image_thumbnail(
@@ -167,8 +177,8 @@ class PostgresMediaLibraryRepository:
                         THUMBNAIL_SIZE_TO_VARIANT[size],
                         enabled_only=enabled_only,
                     )
-                    if variant and str(variant.get("mime_type") or "").split(";")[0] in {"image/png", "image/jpeg"}:
-                        payload = variant_bytes(variant)
+                    payload = variant_bytes(variant) if variant else b""
+                    if payload and str(variant.get("mime_type") or "").split(";")[0] in {"image/png", "image/jpeg"}:
                         return {**variant, "bytes": payload, "etag": '"' + str(variant.get("checksum") or "") + '"'}
                 enabled_clause = " AND enabled IS TRUE" if enabled_only else ""
                 cur.execute(
@@ -181,20 +191,29 @@ class PostgresMediaLibraryRepository:
         data_base64 = str(image.get("data_base64") or "")
         mime_type = str(image.get("mime_type") or "image/png")
         if data_base64:
-            data = decode_image_base64(data_base64)
+            validate_image_source_base64(data_base64)
+            return pending_image_placeholder(image_id=image_id_int, size=size)
         elif image.get("source_url"):
             redirect_url = trusted_https_image_url(image.get("source_url"))
             if redirect_url:
                 return {"redirect_url": redirect_url, "mime_type": mime_type}
             raise ContractError("remote source fetch is disabled in Next media library")
-        else:
-            data = b""
-        return make_thumbnail_bytes(
-            image_id=image_id_int,
-            data=data,
-            mime_type=mime_type,
-            size=size,
-        )
+        raise ContractError("image source is unavailable")
+
+    def generate_image_variants(self, image_id: str) -> bool:
+        try:
+            image_id_int = int(image_id)
+        except (TypeError, ValueError):
+            return False
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM image_library WHERE id = %s", (image_id_int,))
+                image = cur.fetchone()
+                if not image:
+                    return False
+                self._ensure_image_variants(cur, dict(image))
+            conn.commit()
+        return True
 
     def save_item(self, kind: str, payload: dict[str, Any], item_id: str | None = None) -> dict[str, Any]:
         if kind == "image":

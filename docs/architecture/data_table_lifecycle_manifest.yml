@@ -1561,7 +1561,7 @@ tables:
       - questionnaire operations admin API
       - questionnaire H5 read/submit
       - questionnaire completion action resolution
-    migration_source: migrations/baselines/0001_post_legacy.sql; list index added by 0106_critical_read_path_indexes; nullable lead channel binding added by 0116_questionnaire_operations_config
+    migration_source: migrations/baselines/0001_post_legacy.sql; list index added by 0106_critical_read_path_indexes; nullable lead channel binding added by 0116_questionnaire_operations_config; lead QR copy added by 0168_lead_qr_copy_config
     guard_tests:
       - tests/test_data_table_lifecycle_guard.py
       - tests/test_repository_ownership_guard.py
@@ -4340,7 +4340,7 @@ tables:
     runtime_entrypoints:
       - existing production runtime
       - aicrm_next.crm.customer_read_model.sidebar_v2
-    migration_source: migrations/baselines/0001_post_legacy.sql
+    migration_source: migrations/baselines/0001_post_legacy.sql; lead QR copy added by 0168_lead_qr_copy_config
     pii_level: internal_contact
     guard_tests:
       - tests/test_data_table_lifecycle_guard.py
@@ -4835,6 +4835,52 @@ tables:
     <<: *legacy_production_table_defaults
     domain: legacy_commerce
 
+  operation_cycle_action_request_events:
+    domain: operation_cycles
+    lifecycle: event
+    write_owner: aicrm_next.extensions.hxc.operation_cycles
+    read_owners:
+      - operation runner idempotency and audit
+      - operation cycle incident reconstruction
+    replacement: none; immutable aggregate-only local action event ledger
+    drop_candidate: false
+    drop_after: ""
+    runtime_entrypoints:
+      - operation runner event API
+      - operation action result read
+    migration_source: 0169_operation_cycle_codex_actions
+    pii_level: aggregate_only
+    guard_tests:
+      - tests/unit/test_operation_cycle_actions.py
+      - tests/contracts/test_operation_cycle_action_contracts.py
+      - tests/postgres/test_operation_cycle_actions_postgres.py
+      - tests/test_data_table_lifecycle_guard.py
+    notes: Payloads reject identities, local paths, Excel contents, credentials, and raw conversation.
+
+  operation_cycle_action_requests:
+    domain: operation_cycles
+    lifecycle: canonical
+    write_owner: aicrm_next.extensions.hxc.operation_cycles
+    read_owners:
+      - operation cycle current action read model
+      - operation runner claim API
+      - operation cycle admin result card
+    replacement: none; canonical idempotent local Codex action lifecycle and aggregate result
+    drop_candidate: false
+    drop_after: ""
+    runtime_entrypoints:
+      - operation cycle action start
+      - operation runner claim and event APIs
+      - operation action result read
+    migration_source: 0169_operation_cycle_codex_actions
+    pii_level: aggregate_only
+    guard_tests:
+      - tests/unit/test_operation_cycle_actions.py
+      - tests/contracts/test_operation_cycle_action_contracts.py
+      - tests/postgres/test_operation_cycle_actions_postgres.py
+      - tests/test_data_table_lifecycle_guard.py
+    notes: Stores hashes, aggregate counts, plan links, and Codex thread identifiers only; no local artifact or recipient data.
+
   operation_cycle_attempts:
     domain: operation_cycles
     lifecycle: canonical
@@ -4889,6 +4935,28 @@ tables:
     guard_tests:
       - tests/test_operation_cycles_migration.py
       - tests/test_data_table_lifecycle_guard.py
+
+  operation_cycle_runners:
+    domain: operation_cycles
+    lifecycle: canonical
+    write_owner: aicrm_next.extensions.hxc.operation_cycles
+    read_owners:
+      - operation cycle current action availability
+      - operation runner claim API
+    replacement: none; single-machine runner compatibility heartbeat and logical binding registry
+    drop_candidate: false
+    drop_after: ""
+    runtime_entrypoints:
+      - operation runner heartbeat
+      - operation cycle action start preflight
+    migration_source: 0169_operation_cycle_codex_actions
+    pii_level: internal
+    guard_tests:
+      - tests/unit/test_operation_cycle_actions.py
+      - tests/contracts/test_operation_cycle_action_contracts.py
+      - tests/postgres/test_operation_cycle_actions_postgres.py
+      - tests/test_data_table_lifecycle_guard.py
+    notes: Binding values and credentials remain local; CRM stores logical binding keys only.
 
   operation_cycle_runs:
     domain: operation_cycles
@@ -5219,3 +5287,25 @@ tables:
       - tests/test_data_table_lifecycle_guard.py
       - tests/test_data_health_checks.py::test_migrated_schema_matches_lifecycle_manifest
     notes: CAS-updated dependency state. The final welcome effect is released only after every prerequisite succeeds and is never released by cancelled or failed graphs.
+
+  schema_release_compatibility:
+    domain: platform_foundation
+    lifecycle: audit
+    write_owner: migrations.versions
+    read_owners:
+      - aicrm_next.platform.platform_foundation.readiness
+      - trusted release governance
+    replacement: none; canonical forward-compatible schema rollback ledger
+    drop_candidate: false
+    drop_after: ""
+    runtime_entrypoints:
+      - /api/system/health migration readiness
+      - production pre-mutation gate
+      - rollback compatibility verification
+    migration_source: 0170_release_governance_foundation
+    pii_level: none
+    guard_tests:
+      - tests/postgres/test_migration_compatibility.py
+      - tests/postgres/test_current_schema.py
+      - tests/test_data_table_lifecycle_guard.py
+    notes: The current 0169 history is represented by one baseline row. Future expand or contract migrations append compatibility metadata; no production business data is stored.

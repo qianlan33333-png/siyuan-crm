@@ -6,130 +6,18 @@ on:
     branches:
       - main
   workflow_dispatch:
-    inputs:
-      full:
-        description: "Force full regression outside required CI"
-        required: false
-        default: "false"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-fast-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  select:
+  ci-fast-result:
     runs-on: ubuntu-latest
-    outputs:
-      changed_files: ${{ steps.scope.outputs.changed_files }}
-      scopes: ${{ steps.scope.outputs.scopes }}
-      python_tests: ${{ steps.scope.outputs.python_tests }}
-      frontend_tests: ${{ steps.scope.outputs.frontend_tests }}
-      needs_postgres: ${{ steps.scope.outputs.needs_postgres }}
-      needs_dependency_audit: ${{ steps.scope.outputs.needs_dependency_audit }}
-      needs_full_ci: ${{ steps.scope.outputs.needs_full_ci }}
-      force_full: ${{ steps.scope.outputs.force_full }}
-      architecture_gate: ${{ steps.scope.outputs.architecture_gate }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
-        with:
-          fetch-depth: 0
-
-      - name: Select scoped tests
-        id: scope
-        run: python scripts/ci/select_test_scope.py --github-output "$GITHUB_OUTPUT"
-
-      - name: Compare convention selector in shadow mode
-        continue-on-error: true
-        run: >-
-          python scripts/ci/select_test_scope_v2.py
-          --json-output "$RUNNER_TEMP/test-scope-v2-shadow.json"
-          --step-summary "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload selector shadow evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (Node 24)
-        with:
-          name: test-scope-v2-shadow
-          path: ${{ runner.temp }}/test-scope-v2-shadow.json
-          if-no-files-found: warn
-          retention-days: 30
-
-  architecture-gates:
-    needs: select
-    if: needs.select.outputs.architecture_gate != 'none'
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node 24)
-        with:
-          python-version: "3.10.5"
-
-      - name: Restore hashed Python environment
-        id: python-venv-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-v1-${{ runner.os }}-${{ runner.arch }}-py3.10.5-${{ hashFiles('requirements.lock') }}
-
-      - name: Install dependencies on cache miss
-        if: steps.python-venv-cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --require-hashes -r requirements.lock
-
-      - name: Activate hashed Python environment
-        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Run selected architecture gates
-        run: bash scripts/ci/run_architecture_gates.sh --mode "${{ needs.select.outputs.architecture_gate }}"
-
-  fast-python-no-pg:
-    needs: select
-    if: needs.select.outputs.needs_full_ci != 'true' && needs.select.outputs.python_tests != '' && needs.select.outputs.needs_postgres != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
-
-      - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node 24)
-        with:
-          python-version: "3.10.5"
-
-      - name: Restore hashed Python environment
-        id: python-venv-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-v1-${{ runner.os }}-${{ runner.arch }}-py3.10.5-${{ hashFiles('requirements.lock') }}
-
-      - name: Install dependencies on cache miss
-        if: steps.python-venv-cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --require-hashes -r requirements.lock
-
-      - name: Activate hashed Python environment
-        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Run scoped Python tests
-        env:
-          PYTHON_TESTS: ${{ needs.select.outputs.python_tests }}
-        run: python -m pytest ${PYTHON_TESTS} -n auto --dist=loadfile -q --tb=short
-
-  fast-python-pg:
-    needs: select
-    if: needs.select.outputs.needs_full_ci != 'true' && needs.select.outputs.python_tests != '' && needs.select.outputs.needs_postgres == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -147,6 +35,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node 24)
@@ -158,147 +48,42 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: venv-v1-${{ runner.os }}-${{ runner.arch }}-py3.10.5-${{ hashFiles('requirements.lock') }}
+          key: current-tests-${{ runner.os }}-${{ runner.arch }}-py3.10.5-${{ hashFiles('requirements.lock') }}
 
-      - name: Install dependencies on cache miss
+      - name: Install locked dependencies on cache miss
         if: steps.python-venv-cache.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements.lock
 
-      - name: Activate hashed Python environment
+      - name: Activate Python environment
         run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: Run scoped PostgreSQL Python tests
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0 (Node 24)
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Select current behavior tests
+        id: selection
+        run: >-
+          python scripts/ci/select_test_scope.py
+          --json-output "$RUNNER_TEMP/current-test-selection.json"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Run selected tier on this runner
         env:
           DATABASE_URL: postgresql://test:test@localhost:5432/test
-          AICRM_PYTEST_FIXTURE_DEFAULT: "1"
-          PYTHON_TESTS: ${{ needs.select.outputs.python_tests }}
-        run: python -m pytest ${PYTHON_TESTS} -n auto --dist=loadfile -q --tb=short --timeout=120 --timeout-method=thread
+          AICRM_TEST_DATABASE_URL: postgresql://test:test@localhost:5432/test
+        run: python scripts/ci/run_ci.py --selection-file "$RUNNER_TEMP/current-test-selection.json"
 
-  fast-frontend:
-    needs: select
-    if: needs.select.outputs.frontend_tests != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
-
-      - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0 (Node 24)
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (Node 24)
         with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Run scoped frontend tests
-        if: needs.select.outputs.frontend_tests != ''
-        env:
-          FRONTEND_TESTS: ${{ needs.select.outputs.frontend_tests }}
-        run: |
-          for test_file in ${FRONTEND_TESTS}; do
-            node "$test_file"
-          done
-
-  dependency-audit:
-    needs: select
-    if: github.event_name != 'pull_request' || needs.select.outputs.needs_dependency_audit == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0 (Node 24)
-
-      - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node 24)
-        with:
-          python-version: "3.10.5"
-
-      - name: Restore hashed Python environment
-        id: python-venv-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-v1-${{ runner.os }}-${{ runner.arch }}-py3.10.5-${{ hashFiles('requirements.lock') }}
-
-      - name: Install hashed Python lock on cache miss
-        if: steps.python-venv-cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --require-hashes -r requirements.lock
-
-      - name: Activate hashed Python environment
-        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0 (Node 24)
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Validate dependency governance
-        run: python scripts/ci/check_dependency_security.py
-
-      - name: Audit Python dependencies
-        run: python -m pip_audit -r requirements.lock --require-hashes --progress-spinner=off
-
-      - name: Audit Node dependencies
-        run: |
-          npm ci
-          npm audit --audit-level=high
-
-  full-regression:
-    needs: select
-    if: needs.select.outputs.needs_full_ci == 'true'
-    uses: ./.github/workflows/full-regression.yml
-    with:
-      run_governance: false
-
-  ci-fast-result:
-    needs:
-      - select
-      - architecture-gates
-      - fast-python-no-pg
-      - fast-python-pg
-      - fast-frontend
-      - dependency-audit
-      - full-regression
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Required check result
-        env:
-          NEEDS_JSON: ${{ toJson(needs) }}
-          SCOPES: ${{ needs.select.outputs.scopes }}
-          NEEDS_FULL_CI: ${{ needs.select.outputs.needs_full_ci }}
-          ARCHITECTURE_GATE: ${{ needs.select.outputs.architecture_gate }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import sys
-
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = [
-              f"{name}={job['result']}"
-              for name, job in needs.items()
-              if job["result"] not in {"success", "skipped"}
-          ]
-          if (
-              os.environ.get("NEEDS_FULL_CI") == "true"
-              and needs.get("full-regression", {}).get("result") != "success"
-              and not any(item.startswith("full-regression=") for item in failed)
-          ):
-              failed.append(f"full-regression={needs.get('full-regression', {}).get('result', 'missing')}_but_required")
-          print(f"selected_scopes={os.environ.get('SCOPES') or 'none'}")
-          print(f"architecture_gate={os.environ.get('ARCHITECTURE_GATE') or 'none'}")
-          print(f"needs_full_ci={os.environ.get('NEEDS_FULL_CI') or 'false'}")
-          if failed:
-              print("Scoped CI failed: " + ", ".join(failed))
-              sys.exit(1)
-          PY
+          name: ci-fast-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/ci
+          if-no-files-found: warn
+          retention-days: 3
