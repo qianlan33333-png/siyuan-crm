@@ -45,6 +45,7 @@
   };
   const DEFAULT_TIMEOUT_MS = 8000;
   const SDK_TIMEOUT_MS = 5000;
+  const STARTUP_BUDGET_MS = 5000;
   const PANEL_TIMEOUT_MS = {
     workbench: 6500,
     questionnaires: 9000,
@@ -58,7 +59,6 @@
     other_staff_messages: 9000,
   };
   const PANEL_CACHE_TTL_MS = 2 * 60 * 1000;
-  const JSSDK_CONFIG_CACHE_SAFETY_MS = 30 * 1000;
   const JSSDK_CONFIG_CACHE_MAX_TTL_MS = 5 * 60 * 1000;
   const PRODUCT_CARD_IMAGE_PATH = "/static/sidebar_workbench/product-card-cover.png";
 
@@ -105,9 +105,16 @@
     panelRequests: new Map(),
     jssdkConfigRequests: new Map(),
     jssdkConfigCache: new Map(),
+    contextTokenRequests: new Map(),
+    weComSdkReady: null,
+    weComSdkInitPromise: null,
+    bootDeadline: 0,
     timelineRequestVersion: 0,
     materialRequestVersion: 0,
     materialSearchController: null,
+    materialPager: null,
+    materialThumbObserver: null,
+    materialImageController: null,
   };
 
   const debugEnabled = root && root.dataset.debugEnabled === "true";
@@ -304,46 +311,69 @@
   }
 
   function jssdkConfigUrl() {
-    const currentUrl = window.location.href.split("#")[0];
+    const signedPageUrl = new URL(window.location.href.split("#")[0]);
+    signedPageUrl.searchParams.delete("sidebar_oauth");
+    signedPageUrl.searchParams.delete("sidebar_oauth_error");
     const url = new URL(endpoint("jssdkConfigUrl"), window.location.origin);
-    url.searchParams.set("url", currentUrl);
-    if (state.external_userid) url.searchParams.set("external_userid", state.external_userid);
+    url.searchParams.set("url", signedPageUrl.toString());
     return url.toString();
   }
 
-  function jssdkConfigCacheTtlMs(payload) {
-    const context = (payload && payload.sidebar_owner_context) || {};
-    const expiresInMs = Number(context.expires_in) * 1000;
-    if (!Number.isFinite(expiresInMs) || expiresInMs <= JSSDK_CONFIG_CACHE_SAFETY_MS) return 0;
-    return Math.min(JSSDK_CONFIG_CACHE_MAX_TTL_MS, expiresInMs - JSSDK_CONFIG_CACHE_SAFETY_MS);
+  function jssdkStorageKey(url) {
+    return "aicrm_sidebar_jssdk_config:" + url;
+  }
+
+  function publicJssdkPayload(payload) {
+    const copy = Object.assign({}, payload || {});
+    delete copy.sidebar_owner_token;
+    delete copy.sidebar_owner_token_status;
+    delete copy.sidebar_owner_context;
+    delete copy.sidebar_oauth_url;
+    return copy;
   }
 
   function readJssdkConfigCache(url) {
-    const cached = state.jssdkConfigCache.get(url);
+    let cached = state.jssdkConfigCache.get(url);
+    if (!cached && window.sessionStorage) {
+      try {
+        cached = safeJsonParse(window.sessionStorage.getItem(jssdkStorageKey(url)) || "");
+      } catch (_error) {
+        cached = null;
+      }
+    }
     if (!cached) return null;
     if (cached.expiresAt <= Date.now()) {
       state.jssdkConfigCache.delete(url);
+      if (window.sessionStorage) window.sessionStorage.removeItem(jssdkStorageKey(url));
       return null;
     }
+    state.jssdkConfigCache.set(url, cached);
     return cached.payload;
   }
 
   function writeJssdkConfigCache(url, payload) {
-    const ttlMs = jssdkConfigCacheTtlMs(payload);
-    if (ttlMs <= 0) return;
-    state.jssdkConfigCache.set(url, {
-      payload,
-      expiresAt: Date.now() + ttlMs,
-    });
+    const cached = {
+      payload: publicJssdkPayload(payload),
+      expiresAt: Date.now() + JSSDK_CONFIG_CACHE_MAX_TTL_MS,
+    };
+    state.jssdkConfigCache.set(url, cached);
+    if (window.sessionStorage) {
+      try { window.sessionStorage.setItem(jssdkStorageKey(url), JSON.stringify(cached)); } catch (_error) {}
+    }
   }
 
-  async function requestJssdkConfig() {
+  function remainingStartupBudget(fallbackMs) {
+    if (!state.bootDeadline) return fallbackMs || SDK_TIMEOUT_MS;
+    return Math.max(1, Math.min(fallbackMs || SDK_TIMEOUT_MS, state.bootDeadline - Date.now()));
+  }
+
+  async function requestJssdkConfig(timeoutMs) {
     const url = jssdkConfigUrl();
     const cached = readJssdkConfigCache(url);
     if (cached) return cached;
     const pending = state.jssdkConfigRequests.get(url);
     if (pending) return pending;
-    const request = requestJson(url, { timeoutMs: SDK_TIMEOUT_MS, retryCount: 1, retryDelayMs: 300 })
+    const request = requestJson(url, { timeoutMs: Math.max(1, Number(timeoutMs) || SDK_TIMEOUT_MS), retryCount: 0 })
       .then((payload) => {
         writeJssdkConfigCache(url, payload);
         return payload;
@@ -354,16 +384,29 @@
   }
 
   async function refreshSidebarOwnerToken() {
-    if (!state.owner_userid && !state.external_userid) return false;
+    if (!state.external_userid) return false;
+    const key = String(state.external_userid);
+    const pending = state.contextTokenRequests.get(key);
+    if (pending) return pending;
+    const request = (async () => {
     try {
-      const payload = await requestJssdkConfig();
+      const payload = await requestJson(endpoint("contextTokenUrl"), {
+        method: "POST",
+        body: JSON.stringify({ external_userid: state.external_userid }),
+        timeoutMs: remainingStartupBudget(SDK_TIMEOUT_MS),
+        retryCount: 0,
+      });
       applySidebarOwnerToken(payload);
       writeDebug("sidebar owner token refreshed", { status: state.sidebar_owner_token_status, has_token: Boolean(state.sidebar_owner_token) });
       return Boolean(state.sidebar_owner_token);
     } catch (error) {
+      applySidebarOwnerToken((error && error.payload) || {});
       writeDebug("sidebar owner token refresh failed", { message: error.message || String(error) });
       return false;
     }
+    })().finally(() => state.contextTokenRequests.delete(key));
+    state.contextTokenRequests.set(key, request);
+    return request;
   }
 
   function sidebarOAuthAttemptKey() {
@@ -377,6 +420,15 @@
     return window.location.pathname + (query ? "?" + query : "");
   }
 
+  function cleanupSidebarOAuthUrl() {
+    const url = new URL(window.location.href);
+    const hadTransient = url.searchParams.has("sidebar_oauth");
+    url.searchParams.delete("sidebar_oauth");
+    if (hadTransient && window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+    }
+  }
+
   async function maybeStartSidebarOAuth(reason) {
     if (state.sidebar_owner_token || state.sidebar_oauth_started || !state.external_userid) return false;
     const params = new URLSearchParams(window.location.search);
@@ -387,6 +439,12 @@
     }
     if (!state.sidebar_oauth_url) {
       await refreshSidebarOwnerToken();
+    }
+    if (
+      !state.sidebar_oauth_url &&
+      ["", "viewer_session_required", "context_token_required"].indexOf(state.sidebar_owner_token_status) >= 0
+    ) {
+      state.sidebar_oauth_url = "/api/sidebar/oauth/start";
     }
     if (!state.sidebar_oauth_url) {
       writeDebug("sidebar oauth unavailable", { reason: reason || "", owner_token_status: state.sidebar_owner_token_status });
@@ -972,6 +1030,7 @@
   }
 
   function renderMaterialLoadError(type, error) {
+    destroyMaterialResources();
     content.innerHTML = panel(
       "素材",
       materialTypeControls() +
@@ -981,14 +1040,161 @@
     );
   }
 
+  function destroyMaterialResources() {
+    if (state.materialPager) state.materialPager.destroy();
+    state.materialPager = null;
+    if (state.materialThumbObserver) state.materialThumbObserver.disconnect();
+    state.materialThumbObserver = null;
+    if (state.materialImageController) state.materialImageController.abort();
+    state.materialImageController = null;
+  }
+
+  function materialCardHtml(item) {
+    const thumb = item.thumbnail_url
+      ? '<div class="material-thumb thumb image-thumb"><span class="material-thumb-placeholder" data-material-thumb-status>等待加载</span></div>'
+      : '<div class="material-thumb thumb image-thumb preview-unavailable">预览不可用</div>';
+    return (
+      '<article class="card material material--image" data-material-card data-material-id="' + escapeHtml(item.id || "") + '" data-material-thumb-url="' + escapeHtml(item.thumbnail_url || "") + '">' + thumb +
+      '<div class="material-main"><div class="material-tags tags">' +
+      (item.tags || []).map((tag) => '<span class="tag">' + escapeHtml(tag) + "</span>").join("") +
+      '</div></div><button class="btn primary material-send" type="button" data-material-send="' + escapeHtml(item.id || "") + '">发送</button></article>'
+    );
+  }
+
+  function materialThumbStatus(cell) {
+    return cell ? cell.querySelector("[data-material-thumb-status]") : null;
+  }
+
+  function resetMaterialThumbForRetry(card, message, retryable) {
+    const cell = card && card.querySelector ? card.querySelector(".material-thumb") : null;
+    if (!cell) return;
+    cell.classList.add("preview-unavailable");
+    if (retryable) {
+      cell.innerHTML = '<button class="material-thumb-retry" type="button" data-material-thumb-retry>' + escapeHtml(message || "点击重试") + "</button>";
+      return;
+    }
+    cell.textContent = message || "预览不可用";
+  }
+
+  function loadMaterialThumbnail(card) {
+    if (!card || card.dataset.materialLoading === "true") return;
+    const thumbnailUrl = String(card.dataset.materialThumbUrl || "");
+    const cell = card.querySelector(".material-thumb");
+    if (!thumbnailUrl || !cell) return;
+    if (!window.ImageResourceLoader) {
+      resetMaterialThumbForRetry(card, "预览不可用", false);
+      return;
+    }
+    card.dataset.materialLoading = "true";
+    cell.classList.remove("preview-unavailable");
+    cell.innerHTML = '<span class="material-thumb-placeholder" data-material-thumb-status>正在加载</span>';
+    const status = materialThumbStatus(cell);
+    const image = document.createElement("img");
+    image.alt = "图片素材预览";
+    image.width = 64;
+    image.height = 64;
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.fetchPriority = "low";
+    image.style.opacity = "0";
+    image.setAttribute("data-material-thumb-img", "");
+    cell.appendChild(image);
+    window.ImageResourceLoader.loadInto(image, thumbnailUrl, {
+      signal: state.materialImageController ? state.materialImageController.signal : undefined,
+      cancelOutsideViewport: true,
+      onState: function (nextState) {
+        if (!card.isConnected || !status.isConnected) return;
+        if (nextState === "pending") status.textContent = "正在生成";
+        else if (nextState === "retrying") status.textContent = "正在重试";
+        else if (nextState === "loading") status.textContent = "正在加载";
+      },
+    }).then(function () {
+      if (!card.isConnected) return;
+      image.style.opacity = "";
+      if (status.isConnected) status.remove();
+    }).catch(function (error) {
+      if (!card.isConnected) return;
+      const parentAborted = Boolean(state.materialImageController && state.materialImageController.signal.aborted);
+      if (error && error.name === "AbortError") {
+        if (error.reason === "outside_viewport" && !parentAborted && state.materialThumbObserver) {
+          cell.innerHTML = '<span class="material-thumb-placeholder" data-material-thumb-status>等待加载</span>';
+          delete card.dataset.materialLoading;
+          state.materialThumbObserver.observe(card);
+        }
+        return;
+      }
+      resetMaterialThumbForRetry(card, error && error.retryable ? "点击重试" : "预览不可用", Boolean(error && error.retryable));
+    }).finally(function () {
+      delete card.dataset.materialLoading;
+    });
+  }
+
+  function bindMaterialThumbnails(items) {
+    if (!state.materialImageController && typeof AbortController !== "undefined") {
+      state.materialImageController = new AbortController();
+    }
+    if (!state.materialThumbObserver && typeof IntersectionObserver !== "undefined") {
+      state.materialThumbObserver = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const card = entry.target;
+          state.materialThumbObserver.unobserve(card);
+          loadMaterialThumbnail(card);
+        });
+      }, { rootMargin: "60px 0px" });
+    }
+    content.querySelectorAll("[data-material-card]:not([data-material-bound])").forEach((card) => {
+      card.setAttribute("data-material-bound", "true");
+      if (state.materialThumbObserver) state.materialThumbObserver.observe(card);
+      else loadMaterialThumbnail(card);
+    });
+  }
+
+  function setupMaterialPager(entry, query) {
+    const list = content.querySelector("[data-material-list]");
+    if (!list || !entry.has_more || !window.ImageResourceLoader) return;
+    let pager = null;
+    pager = window.ImageResourceLoader.createPager({
+      container: list,
+      pageSize: 5,
+      cooldownMs: 300,
+      initialOffset: entry.next_offset,
+      initialHasMore: entry.has_more,
+      sentinelClass: "material-page-sentinel",
+      fetchPage: async (page) => {
+        const payload = await requestPanelJson(
+          "materials:" + page.offset,
+          queryUrl(endpoint("materialsUrl"), { type: "image", limit: 5, offset: page.offset, q: query }),
+          { signal: page.signal }
+        );
+        return Object.assign({}, payload, { items: payload.materials || [] });
+      },
+      onPage: (items, payload) => {
+        entry.items = entry.items.concat(items);
+        entry.total = Number(payload.total || entry.total || entry.items.length);
+        entry.has_more = Boolean(payload.has_more);
+        entry.next_offset = Number(payload.next_offset == null ? entry.items.length : payload.next_offset);
+        const holder = document.createElement("div");
+        holder.innerHTML = items.map(materialCardHtml).join("");
+        Array.from(holder.children).forEach((node) => list.insertBefore(node, pager.sentinel));
+        bindMaterialThumbnails(items);
+      },
+    });
+    pager.sentinel.style.cssText = "grid-column:1/-1;text-align:center;color:#888;padding:10px 0;font-size:12px;";
+    state.materialPager = pager;
+  }
+
   function renderMaterials() {
+    destroyMaterialResources();
     const controls = materialTypeControls();
     if (state.materialType === "radar") {
       renderRadarLinks(controls);
       return;
     }
     const searchControls = materialSearchControls();
-    const rows = state.data.materials[materialResultKey(state.materialQuery)] || [];
+    const query = String(state.materialQuery || "").trim();
+    const entry = state.data.materials[materialResultKey(query)] || { items: [], has_more: false, next_offset: 0 };
+    const rows = entry.items || [];
     if (!rows.length) {
       content.innerHTML = panel("", controls + searchControls + empty(state.materialQuery ? "没有匹配的图片素材" : "暂无图片素材"));
       return;
@@ -996,23 +1202,14 @@
     content.innerHTML = panel(
       "",
       controls + searchControls +
-        rows
-          .map((item) => {
-            const thumb = item.thumbnail_url
-              ? '<div class="material-thumb thumb image-thumb"><img src="' + escapeHtml(item.thumbnail_url) + '" alt="图片素材预览" width="64" height="64" loading="lazy" decoding="async" fetchpriority="low" data-material-thumb-img></div>'
-              : '<div class="material-thumb thumb image-thumb preview-unavailable">预览不可用</div>';
-            return (
-              '<article class="card material material--image">' + thumb +
-              '<div class="material-main"><div class="material-tags tags">' +
-              (item.tags || []).map((tag) => '<span class="tag">' + escapeHtml(tag) + "</span>").join("") +
-              '</div></div><button class="btn primary material-send" type="button" data-material-send="' + escapeHtml(item.id || "") + '">发送</button></article>'
-            );
-          })
-          .join("")
+        '<div class="material-list" data-material-list>' + rows.map(materialCardHtml).join("") + "</div>"
     );
+    bindMaterialThumbnails(rows);
+    setupMaterialPager(entry, query);
   }
 
   function renderRadarLinks(controls) {
+    destroyMaterialResources();
     const rows = state.data.radar_links || [];
     if (!rows.length) {
       content.innerHTML = panel("", controls + empty("暂无启用中的雷达链接"));
@@ -1183,18 +1380,24 @@
     }
     const query = String(state.materialQuery || "").trim();
     const resultKey = materialResultKey(query);
-    if (Object.prototype.hasOwnProperty.call(state.data.materials, resultKey)) return true;
     if (state.materialSearchController) state.materialSearchController.abort();
-    state.materialSearchController = typeof AbortController !== "undefined" ? new AbortController() : null;
     const requestVersion = ++state.materialRequestVersion;
+    state.materialSearchController = null;
+    if (Object.prototype.hasOwnProperty.call(state.data.materials, resultKey)) return true;
+    state.materialSearchController = typeof AbortController !== "undefined" ? new AbortController() : null;
     try {
       const payload = await requestPanelJson(
         "materials",
-        queryUrl(endpoint("materialsUrl"), { type: "image", limit: 50, q: query }),
+        queryUrl(endpoint("materialsUrl"), { type: "image", limit: 5, offset: 0, q: query }),
         state.materialSearchController ? { signal: state.materialSearchController.signal } : undefined
       );
       if (requestVersion !== state.materialRequestVersion) return false;
-      state.data.materials[resultKey] = payload.materials || [];
+      state.data.materials[resultKey] = {
+        items: payload.materials || [],
+        total: Number(payload.total || 0),
+        has_more: Boolean(payload.has_more),
+        next_offset: Number(payload.next_offset == null ? (payload.materials || []).length : payload.next_offset),
+      };
       state.materialQuickKeywords = payload.quick_keywords || [];
       return true;
     } catch (error) {
@@ -1207,7 +1410,9 @@
 
   async function executeMaterialSearch(query, options) {
     if (state.materialType !== "image") return;
+    destroyMaterialResources();
     state.materialQuery = String(query || "").trim().slice(0, 100);
+    const requestedQuery = state.materialQuery;
     const resultKey = materialResultKey(state.materialQuery);
     if (options && options.force) {
       delete state.data.materials[resultKey];
@@ -1216,7 +1421,7 @@
     content.innerHTML = panel("", materialTypeControls() + materialSearchControls() + '<div class="status">正在搜索图片素材…</div>');
     try {
       const applied = await loadMaterials("image");
-      if (!applied || state.activeTab !== "materials" || state.materialType !== "image") return;
+      if (!applied || requestedQuery !== state.materialQuery || state.activeTab !== "materials" || state.materialType !== "image") return;
       renderMaterials();
     } catch (error) {
       if (state.activeTab !== "materials" || state.materialType !== "image") return;
@@ -1227,6 +1432,7 @@
   async function switchMaterialType(type) {
     if (!materialTabs.some((item) => item[0] === type)) return;
     state.materialType = type;
+    destroyMaterialResources();
     if (state.activeTab !== "materials") return;
     setPanelLoading("素材");
     try {
@@ -1324,6 +1530,7 @@
 
   async function switchTab(tab) {
     if (tab !== "profile" && !isWorkbenchReady()) return;
+    if (state.activeTab === "materials" && tab !== "materials") destroyMaterialResources();
     state.activeTab = tab;
     renderTabs();
     const label = tabs.find((item) => item[0] === tab)?.[1] || "";
@@ -1482,10 +1689,25 @@
     throw new Error(String((res || {}).errmsg || errMsg || "发送失败"));
   }
 
+  function weComSendUnavailableMessage(sdkReady) {
+    const reason = String((sdkReady || {}).reason || "");
+    if (reason === "jssdk_config_failed" && sdkReady && sdkReady.error) return String(sdkReady.error);
+    if (reason === "wx_config_failed" || reason === "agentConfig_failed") {
+      return "企微侧边栏授权失败，请关闭后重新打开";
+    }
+    if (reason === "sdk_timeout") return "企微侧边栏授权超时，请重试";
+    if (reason === "wx_missing" || reason === "agentConfig_missing" || reason === "wx_invoke_missing") {
+      return "企微发送能力未加载，请从企微客户侧边栏重新打开";
+    }
+    return "企微发送能力暂不可用，请重试";
+  }
+
   async function sendLinkToCurrentChat(payload) {
     const sdkReady = await initWeComSdk();
     if (!sdkReady.ok || !window.wx || typeof window.wx.invoke !== "function") {
-      throw new Error("请在企微侧边栏内发送");
+      throw new Error(weComSendUnavailableMessage(
+        sdkReady.ok ? { ok: false, reason: "wx_invoke_missing" } : sdkReady
+      ));
     }
     const res = await invokeWeCom("sendChatMessage", {
       msgtype: "news",
@@ -1504,7 +1726,9 @@
   async function sendImageToCurrentChat(mediaId) {
     const sdkReady = await initWeComSdk();
     if (!sdkReady.ok || !window.wx || typeof window.wx.invoke !== "function") {
-      throw new Error("请在企微侧边栏内发送");
+      throw new Error(weComSendUnavailableMessage(
+        sdkReady.ok ? { ok: false, reason: "wx_invoke_missing" } : sdkReady
+      ));
     }
     const res = await invokeWeCom("sendChatMessage", {
       msgtype: "image",
@@ -1570,69 +1794,83 @@
     return Boolean(state.external_userid);
   }
 
-  async function initWeComSdk() {
+  async function initWeComSdk(options) {
+    if (state.weComSdkReady) return state.weComSdkReady;
+    if (state.weComSdkInitPromise) return state.weComSdkInitPromise;
     if (!window.wx) return { ok: false, status: WORKBENCH_STATES.sdk_unavailable, reason: "wx_missing" };
-    let configPayload;
-    try {
-      configPayload = await requestJssdkConfig();
-      applySidebarOwnerToken(configPayload);
-      writeDebug("jssdk config response", {
-        has_config: Boolean(configPayload && configPayload.config),
-        has_agent_config: Boolean(configPayload && configPayload.agent_config),
-        owner_token_status: state.sidebar_owner_token_status,
-      });
-    } catch (error) {
-      writeDebug("jssdk config error", { message: error.message || String(error) });
-      return { ok: false, status: WORKBENCH_STATES.sdk_unavailable, reason: "jssdk_config_failed", error: error.message || String(error) };
-    }
-    return await new Promise((resolve) => {
-      let resolved = false;
-      const timer = window.setTimeout(() => finish(false, "sdk_timeout"), SDK_TIMEOUT_MS);
-      const finish = (ok, reason) => {
-        if (!resolved) {
-          resolved = true;
-          window.clearTimeout(timer);
-          resolve({ ok, status: ok ? WORKBENCH_STATES.identifying_customer : WORKBENCH_STATES.sdk_unavailable, reason: reason || "" });
-        }
-      };
-      window.wx.config({
-        beta: true,
-        debug: false,
-        appId: configPayload.corp_id,
-        timestamp: Number(configPayload.config.timestamp),
-        nonceStr: configPayload.config.nonceStr,
-        signature: configPayload.config.signature,
-        jsApiList: ["getContext", "sendChatMessage"],
-      });
-      window.wx.ready(function () {
-        writeDebug("wx.config success", { url: configPayload.config.url });
-        if (typeof window.wx.agentConfig !== "function") {
-          finish(false, "agentConfig_missing");
-          return;
-        }
-        window.wx.agentConfig({
-          corpid: configPayload.corp_id,
-          agentid: String(configPayload.agent_id),
-          timestamp: Number(configPayload.agent_config.timestamp),
-          nonceStr: configPayload.agent_config.nonceStr,
-          signature: configPayload.agent_config.signature,
-          jsApiList: ["getContext", "getCurExternalContact", "sendChatMessage"],
-          success: function (res) {
-            writeDebug("wx.agentConfig success", res || {});
-            applyWeComViewerIdentity(res || {}, "agentConfig", { allowUserId: true });
-            finish(true, "");
-          },
-          fail: function (err) {
-            writeDebug("wx.agentConfig fail", err || {});
-            finish(false, "agentConfig_failed");
-          },
+    const useStartupBudget = Boolean(options && options.useStartupBudget);
+    const timeoutForStage = () => useStartupBudget ? remainingStartupBudget(SDK_TIMEOUT_MS) : SDK_TIMEOUT_MS;
+    const initialize = async () => {
+      let configPayload;
+      try {
+        configPayload = await requestJssdkConfig(timeoutForStage());
+        applySidebarOwnerToken(configPayload);
+        writeDebug("jssdk config response", {
+          has_config: Boolean(configPayload && configPayload.config),
+          has_agent_config: Boolean(configPayload && configPayload.agent_config),
+          owner_token_status: state.sidebar_owner_token_status,
+        });
+      } catch (error) {
+        writeDebug("jssdk config error", { message: error.message || String(error) });
+        return { ok: false, status: WORKBENCH_STATES.sdk_unavailable, reason: "jssdk_config_failed", error: error.message || String(error) };
+      }
+      return await new Promise((resolve) => {
+        let resolved = false;
+        const timer = window.setTimeout(() => finish(false, "sdk_timeout"), timeoutForStage());
+        const finish = (ok, reason) => {
+          if (!resolved) {
+            resolved = true;
+            window.clearTimeout(timer);
+            resolve({ ok, status: ok ? WORKBENCH_STATES.identifying_customer : WORKBENCH_STATES.sdk_unavailable, reason: reason || "" });
+          }
+        };
+        window.wx.config({
+          beta: true,
+          debug: false,
+          appId: configPayload.corp_id,
+          timestamp: Number(configPayload.config.timestamp),
+          nonceStr: configPayload.config.nonceStr,
+          signature: configPayload.config.signature,
+          jsApiList: ["sendChatMessage"],
+        });
+        window.wx.ready(function () {
+          writeDebug("wx.config success", { url: configPayload.config.url });
+          if (typeof window.wx.agentConfig !== "function") {
+            finish(false, "agentConfig_missing");
+            return;
+          }
+          window.wx.agentConfig({
+            corpid: configPayload.corp_id,
+            agentid: String(configPayload.agent_id),
+            timestamp: Number(configPayload.agent_config.timestamp),
+            nonceStr: configPayload.agent_config.nonceStr,
+            signature: configPayload.agent_config.signature,
+            jsApiList: ["getCurExternalContact", "sendChatMessage"],
+            success: function (res) {
+              writeDebug("wx.agentConfig success", res || {});
+              applyWeComViewerIdentity(res || {}, "agentConfig", { allowUserId: true });
+              finish(true, "");
+            },
+            fail: function (err) {
+              writeDebug("wx.agentConfig fail", err || {});
+              finish(false, "agentConfig_failed");
+            },
+          });
+        });
+        window.wx.error(function (err) {
+          writeDebug("wx.config fail", err || {});
+          finish(false, "wx_config_failed");
         });
       });
-      window.wx.error(function (err) {
-        writeDebug("wx.config fail", err || {});
-        finish(false, "wx_config_failed");
-      });
-    });
+    };
+    state.weComSdkInitPromise = initialize();
+    try {
+      const result = await state.weComSdkInitPromise;
+      if (result.ok) state.weComSdkReady = result;
+      return result;
+    } finally {
+      state.weComSdkInitPromise = null;
+    }
   }
 
   function invokeWeCom(method, payload, timeoutMs) {
@@ -1659,17 +1897,10 @@
   }
 
   async function resolveContextFromWeCom() {
-    const sdkReady = await initWeComSdk();
+    const sdkReady = await initWeComSdk({ useStartupBudget: true });
     if (!sdkReady.ok || !window.wx || typeof window.wx.invoke !== "function") return sdkReady;
     try {
-      const contextPayload = await invokeWeCom("getContext", {}, SDK_TIMEOUT_MS);
-      writeDebug("getContext result", contextPayload || {});
-      applyWeComViewerIdentity(contextPayload || {}, "getContext", { allowUserId: true });
-    } catch (error) {
-      writeDebug("getContext error", { message: error.message || String(error) });
-    }
-    try {
-      const res = await invokeWeCom("getCurExternalContact", {}, SDK_TIMEOUT_MS);
+      const res = await invokeWeCom("getCurExternalContact", {}, remainingStartupBudget(SDK_TIMEOUT_MS));
       writeDebug("getCurExternalContact result", res || {});
       const externalUserid = extractWeComExternalUserid(res || {});
       if (!externalUserid) {
@@ -1692,6 +1923,8 @@
   }
 
   async function boot() {
+    cleanupSidebarOAuthUrl();
+    state.bootDeadline = Date.now() + STARTUP_BUDGET_MS;
     setWorkbenchState(WORKBENCH_STATES.identifying_customer);
     renderTabs();
     setPanelLoading("");
@@ -1855,6 +2088,12 @@
     const materialSearchClearButton = event.target.closest("[data-material-search-clear]");
     if (materialSearchClearButton) {
       await executeMaterialSearch("");
+      return;
+    }
+    const materialThumbRetryButton = event.target.closest("[data-material-thumb-retry]");
+    if (materialThumbRetryButton) {
+      const card = materialThumbRetryButton.closest("[data-material-card]");
+      loadMaterialThumbnail(card);
       return;
     }
     const orderTypeButton = event.target.closest("[data-order-type]");

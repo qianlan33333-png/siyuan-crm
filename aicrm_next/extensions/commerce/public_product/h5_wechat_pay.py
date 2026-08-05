@@ -46,7 +46,7 @@ from aicrm_next.platform.shared.runtime import (
 )
 from aicrm_next.platform.shared.runtime_settings import managed_runtime_setting
 from aicrm_next.platform.shared.safe_logging import safe_log_exception, safe_log_fields
-from aicrm_next.platform.shared.wechat_identity_page import wechat_identity_failure_response
+from aicrm_next.platform.shared.wechat_identity_page import wechat_full_service_required_response, wechat_identity_failure_response
 from aicrm_next.platform.shared.wechat_h5_session import (
     WECHAT_PAYMENT_IDENTITY_COOKIE,
     WECHAT_PAYMENT_IDENTITY_TTL_SECONDS,
@@ -236,7 +236,7 @@ def payment_oauth_callback(request: Request) -> Response:
         return JSONResponse({"ok": False, "error": "state_invalid"}, status_code=400, headers=route_headers())
     state_cookie = _normalized_text(request.cookies.get(OAUTH_STATE_COOKIE_NAME))
     if not state_cookie:
-        return JSONResponse({"ok": False, "error": "oauth_state_cookie_missing"}, status_code=400, headers=route_headers())
+        return wechat_full_service_required_response(headers=route_headers())
     state_payload = _load_signed_blob(state_cookie)
     if not state_payload:
         return JSONResponse({"ok": False, "error": "oauth_state_cookie_invalid"}, status_code=400, headers=route_headers())
@@ -601,6 +601,16 @@ def _lead_qr_payload(row: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _lead_qr_with_product_copy(qr: dict[str, Any], product: dict[str, Any]) -> dict[str, Any]:
+    if not qr:
+        return {}
+    return {
+        **qr,
+        "title": _normalized_text(product.get("lead_qr_title")),
+        "subtitle": _normalized_text(product.get("lead_qr_subtitle")),
+    }
+
+
 def _resolve_lead_channel_qr(conn: Any, *, channel_id: int | None = None) -> dict[str, Any]:
     if channel_id:
         row = conn.execute(
@@ -632,7 +642,7 @@ def _resolve_lead_channel_qr(conn: Any, *, channel_id: int | None = None) -> dic
 def _lead_qr_for_product_code(conn: Any, product_code: str) -> dict[str, Any]:
     product = conn.execute(
         """
-        SELECT lead_channel_id
+        SELECT lead_channel_id, lead_qr_title, lead_qr_subtitle
         FROM wechat_pay_products
         WHERE product_code = %s
         LIMIT 1
@@ -642,7 +652,7 @@ def _lead_qr_for_product_code(conn: Any, product_code: str) -> dict[str, Any]:
     if not product:
         return {}
     channel_id = int(product.get("lead_channel_id") or 0) or None
-    return _resolve_lead_channel_qr(conn, channel_id=channel_id)
+    return _lead_qr_with_product_copy(_resolve_lead_channel_qr(conn, channel_id=channel_id), dict(product))
 
 
 def _completion_projection_blocks_lead_qr(completion: dict[str, Any]) -> bool:
@@ -660,7 +670,7 @@ def _lead_qr_for_product(conn: Any, product: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         channel_id = None
     if channel_id:
-        return _resolve_lead_channel_qr(conn, channel_id=channel_id)
+        return _lead_qr_with_product_copy(_resolve_lead_channel_qr(conn, channel_id=channel_id), product)
     return _lead_qr_for_product_code(conn, _normalized_text(product.get("product_code")))
 
 
